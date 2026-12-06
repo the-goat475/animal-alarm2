@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Animal Detector Alarm</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #20242b; color: #fff;
+    display: flex; flex-direction: column;
+    transition: background-color 0.25s;
+  }
+  header { display: flex; gap: 12px; align-items: center; padding: 14px 18px; flex-wrap: wrap;
+           background: rgba(0,0,0,0.35); }
+  header h1 { font-size: 18px; margin: 0 auto 0 0; font-weight: 600; }
+  button {
+    font: inherit; font-size: 16px; padding: 10px 16px; border-radius: 8px;
+    border: 2px solid #fff; background: transparent; color: #fff; cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: rgba(255,255,255,0.18); }
+  button:disabled { opacity: 0.4; cursor: default; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+         text-align: center; padding: 20px; }
+  #status { font-size: clamp(36px, 8vw, 96px); font-weight: 800; line-height: 1.05;
+            text-shadow: 0 2px 8px rgba(0,0,0,0.45); }
+  #detail { font-size: clamp(16px, 2.4vw, 26px); margin-top: 16px; text-shadow: 0 1px 4px rgba(0,0,0,0.5); }
+  footer { display: grid; grid-template-columns: repeat(3, 1fr) 2fr; gap: 12px; padding: 14px 18px;
+           background: rgba(0,0,0,0.45); }
+  .count { text-align: center; }
+  .count b { display: block; font-size: 30px; font-variant-numeric: tabular-nums; }
+  .count span { font-size: 13px; }
+  #log { font: 13px ui-monospace, Menlo, Consolas, monospace; max-height: 96px; overflow-y: auto;
+         margin: 0; padding: 0 0 0 4px; list-style: none; text-align: left; }
+  @media (max-width: 700px) { footer { grid-template-columns: repeat(3, 1fr); } #log { grid-column: 1 / -1; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Animal Detector Alarm</h1>
+  <button id="connect">Connect to detector</button>
+  <button id="relearn" disabled>Relearn empty scene</button>
+  <button id="mute" aria-pressed="false">Sound: on</button>
+</header>
+<main>
+  <div id="status">Not connected</div>
+  <div id="detail">Plug in the detector, then press "Connect to detector" and pick the Pico.</div>
+</main>
+<footer>
+  <div class="count"><b id="cWarmMove">0</b><span>Warm and moving</span></div>
+  <div class="count"><b id="cWarmStill">0</b><span>Warm and still</span></div>
+  <div class="count"><b id="cCold">0</b><span>Motion, no heat</span></div>
+  <ul id="log" aria-label="Recent detections"></ul>
+</footer>
+<script>
+// Each rule: text to look for in a line from the detector, then what the page does.
+const RULES = [
+  { find: "WARM ANIMAL MOVING",        key: "warmMove",  color: "#c62828", title: "WARM ANIMAL MOVING!", beeps: [1760, 1760, 1760], len: 0.08 },
+  { find: "Warm animal holding still", key: "warmStill", color: "#b26a00", title: "Warm animal, holding still", beeps: [880], len: 0.15 },
+  { find: "Motion but no heat",        key: "cold",      color: "#1565c0", title: "Motion, no heat", beeps: [440], len: 0.3 },
+  { find: "All clear",                 key: "clear",     color: "#2e7d32", title: "All clear", beeps: [], len: 0 },
+  { find: "Learning the empty scene",  key: "learn",     color: "#546e7a", title: "Learning the empty scene...", beeps: [], len: 0 },
+  { find: "Ready!",                    key: "clear",     color: "#2e7d32", title: "Ready", beeps: [], len: 0 },
+];
+const COUNT_IDS = { warmMove: "cWarmMove", warmStill: "cWarmStill", cold: "cCold" };
+
+const $ = (id) => document.getElementById(id);
+let port = null, writer = null, audio = null, muted = false, lastKey = "";
+
+function beep(freqs, len) {
+  if (muted || !freqs.length) return;
+  if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+  let t = audio.currentTime;
+  for (const f of freqs) {
+    const osc = audio.createOscillator(), gain = audio.createGain();
+    osc.type = "square"; osc.frequency.value = f; gain.gain.value = 0.15;
+    osc.connect(gain); gain.connect(audio.destination);
+    osc.start(t); osc.stop(t + len);
+    t += len + 0.06;
+  }
+}
+
+function show(title, detail, color) {
+  $("status").textContent = title;
+  $("detail").textContent = detail;
+  document.body.style.backgroundColor = color;
+}
+
+function handleLine(line) {
+  line = line.trim();
+  if (!line) return;
+  const rule = RULES.find((r) => line.includes(r.find));
+  if (!rule) {
+    // An error message from the detector's own code: show it so it can be fixed.
+    if (line.includes("Error") || line.includes("Traceback")) show("Detector error", line, "#4a148c");
+    return;
+  }
+  show(rule.title, line, rule.color);
+  beep(rule.beeps, rule.len);
+  // Count and log a detection only when it starts, not every second it lasts.
+  if (COUNT_IDS[rule.key] && rule.key !== lastKey) {
+    const el = $(COUNT_IDS[rule.key]);
+    el.textContent = Number(el.textContent) + 1;
+    const li = document.createElement("li");
+    li.textContent = new Date().toLocaleTimeString() + "  " + rule.title;
+    $("log").prepend(li);
+  }
+  lastKey = rule.key;
+}
+
+async function readLoop() {
+  const decoder = new TextDecoder();
+  const reader = port.readable.getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop();
+      lines.forEach(handleLine);
+    }
+  } catch (err) {
+    show("Connection lost", "Check the USB cable, then press Connect again.", "#20242b");
+  } finally {
+    reader.releaseLock();
+    $("connect").disabled = false;
+    $("relearn").disabled = true;
+  }
+}
+
+$("connect").addEventListener("click", async () => {
+  if (!("serial" in navigator)) {
+    show("Web Serial is not available", "Use the Chrome browser. A school-managed Chromebook may block this feature.", "#20242b");
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    writer = port.writable.getWriter();
+    $("connect").disabled = true;
+    $("relearn").disabled = false;
+    show("Connected", "Waiting for the detector...", "#546e7a");
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    readLoop();
+  } catch (err) {
+    show("Could not connect", "Close the code editor's connection first, then try again. (" + err.message + ")", "#20242b");
+  }
+});
+
+// Ctrl-C then Ctrl-D makes CircuitPython restart code.py, which relearns the scene.
+$("relearn").addEventListener("click", async () => {
+  if (writer) await writer.write(new Uint8Array([3, 4]));
+});
+
+$("mute").addEventListener("click", () => {
+  muted = !muted;
+  $("mute").textContent = muted ? "Sound: off" : "Sound: on";
+  $("mute").setAttribute("aria-pressed", String(muted));
+});
+</script>
+</body>
+</html>
