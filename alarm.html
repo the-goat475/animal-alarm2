@@ -28,6 +28,7 @@
   #status { font-size: clamp(36px, 8vw, 96px); font-weight: 800; line-height: 1.05;
             text-shadow: 0 2px 8px rgba(0,0,0,0.45); }
   #detail { font-size: clamp(16px, 2.4vw, 26px); margin-top: 16px; text-shadow: 0 1px 4px rgba(0,0,0,0.5); }
+  #speed { font-size: clamp(16px, 2.6vw, 30px); margin-top: 14px; font-weight: 700; min-height: 1.3em; text-shadow: 0 1px 4px rgba(0,0,0,0.5); }
   footer { display: grid; grid-template-columns: repeat(3, 1fr) 2fr; gap: 12px; padding: 14px 18px;
            background: rgba(0,0,0,0.45); }
   .count { text-align: center; }
@@ -48,6 +49,7 @@
 <main>
   <div id="status">Not connected</div>
   <div id="detail">Plug in the detector, then press "Connect to detector" and pick the Pico.</div>
+  <div id="speed"></div>
 </main>
 <footer>
   <div class="count"><b id="cWarmMove">0</b><span>Warm and moving</span></div>
@@ -56,32 +58,67 @@
   <ul id="log" aria-label="Recent detections"></ul>
 </footer>
 <script>
-// Each rule: text to look for in a line from the detector, then what the page does.
+// Each rule: words to look for in a line from the detector, then what the page does.
+// freq is the beep pitch. 0 means silent.
 const RULES = [
-  { find: "WARM ANIMAL MOVING",        key: "warmMove",  color: "#c62828", title: "WARM ANIMAL MOVING!", beeps: [1760, 1760, 1760], len: 0.08 },
-  { find: "Warm animal holding still", key: "warmStill", color: "#b26a00", title: "Warm animal, holding still", beeps: [880], len: 0.15 },
-  { find: "Motion but no heat",        key: "cold",      color: "#1565c0", title: "Motion, no heat", beeps: [440], len: 0.3 },
-  { find: "All clear",                 key: "clear",     color: "#2e7d32", title: "All clear", beeps: [], len: 0 },
-  { find: "Learning the empty scene",  key: "learn",     color: "#546e7a", title: "Learning the empty scene...", beeps: [], len: 0 },
-  { find: "Ready!",                    key: "clear",     color: "#2e7d32", title: "Ready", beeps: [], len: 0 },
+  { find: "WARM ANIMAL MOVING",        key: "warmMove",  color: "#c62828", title: "WARM ANIMAL MOVING!", freq: 1760, len: 0.07 },
+  { find: "Warm animal holding still", key: "warmStill", color: "#b26a00", title: "Warm animal, holding still", freq: 880, len: 0.1 },
+  { find: "Motion but no heat",        key: "cold",      color: "#1565c0", title: "Motion, no heat", freq: 440, len: 0.15 },
+  { find: "All clear",                 key: "clear",     color: "#2e7d32", title: "All clear", freq: 0 },
+  { find: "Learning the empty scene",  key: "learn",     color: "#546e7a", title: "Learning the empty scene...", freq: 0 },
+  { find: "Ready!",                    key: "clear",     color: "#2e7d32", title: "Ready", freq: 0 },
 ];
 const COUNT_IDS = { warmMove: "cWarmMove", warmStill: "cWarmStill", cold: "cCold" };
 
+// ---- How close is it? Turn the clue line into the time between beeps ----
+const FASTEST = 100;    // milliseconds between beeps when very close
+const SLOWEST = 1000;   // milliseconds between beeps when far away
+const limit = (ms) => Math.min(SLOWEST, Math.max(FASTEST, ms));
+
+function beepGap(line) {
+  // Best clue: the LiDAR beam gives an exact distance (in cm or m)
+  const beam = line.match(/BROKEN at ([\d.]+) ?(cm|m)\b/);
+  if (beam) {
+    let meters = parseFloat(beam[1]);
+    if (beam[2] === "cm") meters = meters / 100;
+    return { gap: limit(meters * 150), why: "beam: " + meters.toFixed(2) + " m away" };
+  }
+  // Next best: the bigger the warm spot, the closer the animal
+  const heat = line.match(/heat pixels: (\d+)/);
+  const pixels = heat ? parseInt(heat[1], 10) : 0;
+  if (pixels >= 2) {
+    return { gap: limit(1600 / Math.sqrt(pixels)), why: "warm spot: " + pixels + " pixels" };
+  }
+  // Radar only: distance unknown, so beep slowly
+  return { gap: 1200, why: "radar only, distance unknown" };
+}
+
 const $ = (id) => document.getElementById(id);
 let port = null, writer = null, audio = null, muted = false, lastKey = "";
+let alarm = null, lastAlarm = 0, lastBeep = 0;
 
-function beep(freqs, len) {
-  if (muted || !freqs.length) return;
+function tone(freq, len) {
   if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
-  let t = audio.currentTime;
-  for (const f of freqs) {
-    const osc = audio.createOscillator(), gain = audio.createGain();
-    osc.type = "square"; osc.frequency.value = f; gain.gain.value = 0.15;
-    osc.connect(gain); gain.connect(audio.destination);
-    osc.start(t); osc.stop(t + len);
-    t += len + 0.06;
-  }
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = "square"; osc.frequency.value = freq; gain.gain.value = 0.15;
+  osc.connect(gain); gain.connect(audio.destination);
+  osc.start(); osc.stop(audio.currentTime + len);
 }
+
+// The beeper checks 30 times a second whether it is time for the next beep.
+// It stops by itself if the detector goes quiet for 2.5 seconds.
+setInterval(() => {
+  const now = performance.now();
+  if (!alarm || now - lastAlarm > 2500) {
+    if (alarm) $("speed").textContent = "";
+    alarm = null;
+    return;
+  }
+  if (now - lastBeep >= alarm.gap) {
+    if (!muted) tone(alarm.freq, alarm.len);
+    lastBeep = now;
+  }
+}, 30);
 
 function show(title, detail, color) {
   $("status").textContent = title;
@@ -94,12 +131,22 @@ function handleLine(line) {
   if (!line) return;
   const rule = RULES.find((r) => line.includes(r.find));
   if (!rule) {
-    // An error message from the detector's own code: show it so it can be fixed.
-    if (line.includes("Error") || line.includes("Traceback")) show("Detector error", line, "#4a148c");
+    if (line.includes("Error") || line.includes("Traceback")) {
+      alarm = null; $("speed").textContent = "";
+      show("Detector error", line, "#4a148c");
+    }
     return;
   }
   show(rule.title, line, rule.color);
-  beep(rule.beeps, rule.len);
+  if (rule.freq) {
+    const g = beepGap(line);
+    alarm = { freq: rule.freq, len: rule.len, gap: g.gap };
+    lastAlarm = performance.now();
+    $("speed").textContent = "Beeping every " + (g.gap / 1000).toFixed(1) + " s  (" + g.why + ")";
+  } else {
+    alarm = null;
+    $("speed").textContent = "";
+  }
   // Count and log a detection only when it starts, not every second it lasts.
   if (COUNT_IDS[rule.key] && rule.key !== lastKey) {
     const el = $(COUNT_IDS[rule.key]);
@@ -125,6 +172,7 @@ async function readLoop() {
       lines.forEach(handleLine);
     }
   } catch (err) {
+    alarm = null;
     show("Connection lost", "Check the USB cable, then press Connect again.", "#20242b");
   } finally {
     reader.releaseLock();
